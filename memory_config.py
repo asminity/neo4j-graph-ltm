@@ -1,0 +1,91 @@
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import dotenv_values
+
+
+class ConfigurationError(ValueError):
+    pass
+
+
+def _load_env(path: Path) -> dict[str, str | None]:
+    return {**dotenv_values(path, interpolate=False), **os.environ}
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    base_url: str
+    model: str
+    api_key: str = field(repr=False)
+
+    @classmethod
+    def load(cls, path: Path = Path(__file__).with_name(".env")):
+        values = _load_env(path)
+        for key in ("OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_API_KEY"):
+            if not values.get(key):
+                raise ConfigurationError(f"Set {key} in {path} or the environment")
+        return cls(
+            base_url=values["OPENAI_BASE_URL"],
+            model=values["OPENAI_MODEL"],
+            api_key=values["OPENAI_API_KEY"],
+        )
+
+
+@dataclass(frozen=True)
+class EmbeddingConfig:
+    base_url: str
+    model: str
+    api_key: str = field(repr=False)
+    dimensions: int = 1536
+
+    @classmethod
+    def load_optional(cls, path: Path = Path(__file__).with_name(".env")):
+        values = _load_env(path)
+        model = values.get("OPENAI_EMBEDDING_MODEL")
+        if not model:
+            return None
+
+        base_url = values.get("OPENAI_EMBEDDING_BASE_URL") or values.get("OPENAI_BASE_URL")
+        api_key = values.get("OPENAI_EMBEDDING_API_KEY") or values.get("OPENAI_API_KEY")
+        if not base_url or not api_key:
+            raise ConfigurationError(
+                f"Set OPENAI_BASE_URL and OPENAI_API_KEY in {path} or the environment"
+            )
+
+        raw_dims = values.get("EMBEDDING_DIMENSIONS")
+        try:
+            dimensions = int(raw_dims) if raw_dims else 1536
+        except ValueError as exc:
+            raise ConfigurationError("EMBEDDING_DIMENSIONS must be a positive integer") from exc
+        if dimensions <= 0:
+            raise ConfigurationError("EMBEDDING_DIMENSIONS must be a positive integer")
+
+        return cls(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            dimensions=dimensions,
+        )
+
+
+@dataclass(frozen=True)
+class MemoryConfig:
+    uri: str
+    user: str
+    password: str = field(repr=False)
+    database: str | None = None
+
+    @classmethod
+    def load(cls, path: Path = Path(__file__).with_name(".env")):
+        values = _load_env(path)
+        for key in ("NEO4J_URI", "NEO4J_USER", "NEO4J_PASSWORD"):
+            if not values.get(key):
+                raise ConfigurationError(f"Set {key} in {path} or the environment")
+
+        return cls(
+            values["NEO4J_URI"],
+            values["NEO4J_USER"],
+            values["NEO4J_PASSWORD"],
+            values.get("NEO4J_DATABASE") or None,
+        )
