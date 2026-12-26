@@ -238,14 +238,34 @@ EMBEDDING_DIMENSIONS=1536
 # OPENAI_EMBEDDING_API_KEY=...
 ```
 
+Each memory task can use its own OpenAI-compatible Chat Completions endpoint with strict JSON Schema output. Add the three settings for a task to `.env` when you want to use a separate model. Tasks without their own settings use the `OPENAI_*` settings above.
+
+| Task | Base URL | Model name | API key | Response schema |
+| --- | --- | --- | --- | --- |
+| Extract facts | `LTM_EXTRACTION_BASE_URL` | `LTM_EXTRACTION_MODEL` | `LTM_EXTRACTION_API_KEY` | `ExtractionResult` |
+| Match entity names | `LTM_ALIAS_BASE_URL` | `LTM_ALIAS_MODEL` | `LTM_ALIAS_API_KEY` | `AliasMatchDecision` |
+| Decide how to update facts | `LTM_RECONCILE_BASE_URL` | `LTM_RECONCILE_MODEL` | `LTM_RECONCILE_API_KEY` | `ReconcileResult` |
+| Decide whether to retrieve historical facts | `LTM_HISTORY_BASE_URL` | `LTM_HISTORY_MODEL` | `LTM_HISTORY_API_KEY` | `HistoryIntentDecision` |
+
+For example, these settings switch only fact extraction to a local endpoint:
+
+```env
+LTM_EXTRACTION_BASE_URL=http://127.0.0.1:8000/v1
+LTM_EXTRACTION_MODEL=your-extraction-model
+LTM_EXTRACTION_API_KEY=your-extraction-api-key
+```
+
+The extraction endpoint receives `message`, `occurred_at`, and `speaker` and returns the full `ExtractionResult` schema. When comparing benchmark runs, record any task-specific settings alongside the results. The bundled evaluation adapter reports the shared model in `run.json`.
+
 ### 3. Apply the Neo4j schema
 ```powershell
 python -m ltm_schema
 ```
 
-### 4. Load the sample chats
+### 4. Add and recall a message for Asmit
 ```powershell
-python store_chats.py
+python ingest_message.py "I moved to Japan."
+python retrieve_message.py "Where do I live now?"
 ```
 
 ### 5. Use the CLI directly
@@ -285,7 +305,8 @@ Live Neo4j integration tests automatically skip if Neo4j is unreachable.
 | [ltm_schema.py](ltm_schema.py) | Neo4j uniqueness constraints, lookup/full-text indexes, and optional vector index |
 | [ltm_extractor.py](ltm_extractor.py) | LLM extraction, quote grounding, alias confirmation, history-intent detection, and `ADD`/`NOOP`/`UPDATE`/`INVALIDATE` reconciliation |
 | [ltm_store.py](ltm_store.py) | `LTMStore` (ingest, background ingest, 4-stage retrieval, `format_context`, hygiene API, CLI) |
-| [store_chats.py](store_chats.py) | Standalone script loading 10 sample chats and running sample recall queries |
+| [ingest_message.py](ingest_message.py) | Add one message to Asmit's memory with a new source ID |
+| [retrieve_message.py](retrieve_message.py) | Recall facts from Asmit's memory using a question |
 | [memory_config.py](memory_config.py) | `.env` / environment loaders (`ModelConfig`, `MemoryConfig`, optional `EmbeddingConfig`) |
 | [memory_db.py](memory_db.py) | Async Neo4j driver wrapper |
 | [test_ltm.py](test_ltm.py) | Unit tests and live Neo4j integration tests |

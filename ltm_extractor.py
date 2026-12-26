@@ -113,9 +113,10 @@ async def detect_history_intent(
     query: str,
     model: ModelCall | None = None,
 ) -> bool:
-    caller = model or configured_model
     payload = json.dumps({"query": query})
-    raw = await caller(HISTORY_INTENT_PROMPT, payload, HistoryIntentDecision)
+    raw = await _call_memory_model(
+        model, "LTM_HISTORY", HISTORY_INTENT_PROMPT, payload, HistoryIntentDecision,
+    )
     decision = HistoryIntentDecision.model_validate_json(raw)
     return decision.include_history
 
@@ -124,8 +125,10 @@ async def configured_model(
     prompt: str,
     payload: str,
     schema: type[BaseModel],
+    *,
+    prefix: str = "OPENAI",
 ) -> str:
-    config = ModelConfig.load()
+    config = ModelConfig.load(prefix=prefix)
     async with AsyncOpenAI(
         api_key=config.api_key,
         base_url=config.base_url,
@@ -149,7 +152,7 @@ async def configured_model(
         )
 
     if not response.choices:
-        raise ValueError("The extraction provider returned no choices")
+        raise ValueError(f"The provider returned no choices for {schema.__name__}")
 
     choice = response.choices[0]
     if (
@@ -157,9 +160,21 @@ async def configured_model(
         or choice.message.refusal
         or not choice.message.content
     ):
-        raise ValueError("The extraction provider did not return a completed response")
+        raise ValueError(f"The provider did not return a completed response for {schema.__name__}")
 
     return choice.message.content
+
+
+async def _call_memory_model(
+    model: ModelCall | None,
+    prefix: str,
+    prompt: str,
+    payload: str,
+    schema: type[BaseModel],
+) -> str:
+    if model is not None:
+        return await model(prompt, payload, schema)
+    return await configured_model(prompt, payload, schema, prefix=prefix)
 
 
 async def configured_embedder(texts: list[str]) -> list[list[float]]:
@@ -232,7 +247,6 @@ async def extract(
     message: Message,
     model: ModelCall | None = None,
 ) -> ExtractionResult:
-    caller = model or configured_model
     payload = json.dumps(
         {
             "message": message.content,
@@ -240,7 +254,9 @@ async def extract(
             "speaker": message.user_name,
         }
     )
-    raw = await caller(EXTRACTION_PROMPT, payload, ExtractionResult)
+    raw = await _call_memory_model(
+        model, "LTM_EXTRACTION", EXTRACTION_PROMPT, payload, ExtractionResult,
+    )
     return ExtractionResult.model_validate_json(raw)
 
 
@@ -254,7 +270,6 @@ async def confirm_entity_match(
     if not candidates:
         return None
 
-    caller = model or configured_model
     payload = json.dumps(
         {
             "mention": mention.model_dump(mode="json"),
@@ -270,7 +285,9 @@ async def confirm_entity_match(
             ],
         }
     )
-    raw = await caller(ALIAS_PROMPT, payload, AliasMatchDecision)
+    raw = await _call_memory_model(
+        model, "LTM_ALIAS", ALIAS_PROMPT, payload, AliasMatchDecision,
+    )
     decision = AliasMatchDecision.model_validate_json(raw)
     valid_ids = {cand["id"] for cand in candidates}
     if (
@@ -297,7 +314,6 @@ async def decide_memory_actions(
             for fact, _, _ in facts
         ]
 
-    caller = model or configured_model
     payload = json.dumps(
         {
             "new_facts": [
@@ -325,7 +341,9 @@ async def decide_memory_actions(
             ],
         }
     )
-    raw = await caller(RECONCILE_PROMPT, payload, ReconcileResult)
+    raw = await _call_memory_model(
+        model, "LTM_RECONCILE", RECONCILE_PROMPT, payload, ReconcileResult,
+    )
     parsed = ReconcileResult.model_validate_json(raw)
     valid_rel_ids = {rel["id"] for rel in existing_rels}
     by_index = {item.fact_index: item for item in parsed.actions}

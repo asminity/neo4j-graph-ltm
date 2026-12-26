@@ -1,7 +1,7 @@
 import json
 import unittest
 from datetime import date, datetime, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from openai.lib._pydantic import to_strict_json_schema
@@ -29,7 +29,7 @@ from ltm_models import (
 )
 from ltm_schema import apply_schema
 from ltm_store import LTMStore, format_context
-from memory_config import MemoryConfig
+from memory_config import ConfigurationError, MemoryConfig, ModelConfig
 from memory_db import MemoryDatabase
 
 
@@ -45,6 +45,55 @@ def make_message(content: str, owner: str = "user_test", source: str = "msg_1") 
 
 
 class UnitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_memory_task_selects_its_own_model(self):
+        responses = [
+            {"should_store": False, "entities": [], "facts": []},
+            {"matched_entity_id": "college", "confidence": 0.99},
+            {"actions": [{"fact_index": 0, "action": "NOOP", "target_rel_id": "rel_1"}]},
+            {"include_history": True},
+        ]
+        fact = ExtractedFact(
+            subject="USER", relation="STUDIES_AT", object="IIIT Nagpur",
+            fact="Asmit studies at IIIT Nagpur.", evidence="I study at IIIT Nagpur.",
+        )
+        existing = {
+            "id": "rel_1", "subject_id": "user", "relation": fact.relation,
+            "object_id": "college", "fact": fact.fact,
+        }
+        with patch("ltm_extractor.configured_model", new_callable=AsyncMock) as caller:
+            caller.side_effect = [json.dumps(response) for response in responses]
+            self.assertFalse((await extract(make_message("Hello."))).should_store)
+            self.assertEqual(await confirm_entity_match(
+                ExtractedEntity(name="IIITN", type="organization"),
+                [{"id": "college", "name": "IIIT Nagpur", "type": "organization"}],
+            ), "college")
+            self.assertEqual(await decide_memory_actions(
+                [(fact, "user", "college")], [existing],
+            ), [("NOOP", "rel_1")])
+            self.assertTrue(await detect_history_intent("Where did I live before?"))
+        self.assertEqual(
+            [call.kwargs["prefix"] for call in caller.await_args_list],
+            ["LTM_EXTRACTION", "LTM_ALIAS", "LTM_RECONCILE", "LTM_HISTORY"],
+        )
+
+    def test_task_model_override_and_fallback(self):
+        settings = {
+            "OPENAI_BASE_URL": "https://default.example/v1",
+            "OPENAI_MODEL": "general-model",
+            "OPENAI_API_KEY": "general-key",
+            "LTM_ALIAS_BASE_URL": "https://alias.example/v1",
+            "LTM_ALIAS_MODEL": "alias-model",
+            "LTM_ALIAS_API_KEY": "alias-key",
+            "LTM_HISTORY_MODEL": "incomplete-history-model",
+        }
+        with patch("memory_config._load_env", return_value=settings):
+            self.assertEqual(ModelConfig.load(prefix="LTM_ALIAS"), ModelConfig(
+                "https://alias.example/v1", "alias-model", "alias-key",
+            ))
+            self.assertEqual(ModelConfig.load(prefix="LTM_RECONCILE"), ModelConfig.load())
+            with self.assertRaisesRegex(ConfigurationError, "LTM_HISTORY_BASE_URL"):
+                ModelConfig.load(prefix="LTM_HISTORY")
+
     def test_strict_json_schemas_build_cleanly(self):
         for model in (
             ExtractionResult,

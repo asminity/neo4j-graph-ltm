@@ -20,15 +20,20 @@ class ModelConfig:
     api_key: str = field(repr=False)
 
     @classmethod
-    def load(cls, path: Path = Path(__file__).with_name(".env")):
+    def load(cls, path: Path = Path(__file__).with_name(".env"), *, prefix: str = "OPENAI"):
         values = _load_env(path)
-        for key in ("OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_API_KEY"):
+        suffixes = ("BASE_URL", "MODEL", "API_KEY")
+        if not any(values.get(f"{prefix}_{suffix}") for suffix in suffixes):
+            prefix = "OPENAI"
+
+        for suffix in suffixes:
+            key = f"{prefix}_{suffix}"
             if not values.get(key):
                 raise ConfigurationError(f"Set {key} in {path} or the environment")
         return cls(
-            base_url=values["OPENAI_BASE_URL"],
-            model=values["OPENAI_MODEL"],
-            api_key=values["OPENAI_API_KEY"],
+            base_url=values[f"{prefix}_BASE_URL"],
+            model=values[f"{prefix}_MODEL"],
+            api_key=values[f"{prefix}_API_KEY"],
         )
 
 
