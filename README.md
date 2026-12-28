@@ -227,18 +227,14 @@ NEO4J_USER=neo4j
 NEO4J_PASSWORD=your_password
 NEO4J_DATABASE=neo4j
 
-OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_MODEL=gpt-4o-mini
-OPENAI_API_KEY=your_api_key
-
-# Optional — enables vector search on :Entity.embedding
+# Optional vector search
+OPENAI_EMBEDDING_BASE_URL=https://api.openai.com/v1
 OPENAI_EMBEDDING_MODEL=text-embedding-3-small
-EMBEDDING_DIMENSIONS=1536
-# OPENAI_EMBEDDING_BASE_URL=...
-# OPENAI_EMBEDDING_API_KEY=...
+OPENAI_EMBEDDING_API_KEY=your_embedding_api_key
+OPENAI_EMBEDDING_DIMENSIONS=1536
 ```
 
-Each memory task can use its own OpenAI-compatible Chat Completions endpoint with strict JSON Schema output. Add the three settings for a task to `.env` when you want to use a separate model. Tasks without their own settings use the `OPENAI_*` settings above.
+Set the three settings for each task in `.env`. Each task can use its own OpenAI-compatible Chat Completions endpoint with strict JSON Schema output. Existing configurations can still use a shared `OPENAI_BASE_URL`, `OPENAI_MODEL`, and `OPENAI_API_KEY` as defaults.
 
 | Task | Base URL | Model name | API key | Response schema |
 | --- | --- | --- | --- | --- |
@@ -246,6 +242,7 @@ Each memory task can use its own OpenAI-compatible Chat Completions endpoint wit
 | Match entity names | `LTM_ALIAS_BASE_URL` | `LTM_ALIAS_MODEL` | `LTM_ALIAS_API_KEY` | `AliasMatchDecision` |
 | Decide how to update facts | `LTM_RECONCILE_BASE_URL` | `LTM_RECONCILE_MODEL` | `LTM_RECONCILE_API_KEY` | `ReconcileResult` |
 | Decide whether to retrieve historical facts | `LTM_HISTORY_BASE_URL` | `LTM_HISTORY_MODEL` | `LTM_HISTORY_API_KEY` | `HistoryIntentDecision` |
+| Run the offline baseline evaluation | `LTM_BASELINE_BASE_URL` | `LTM_BASELINE_MODEL` | `LTM_BASELINE_API_KEY` | `ExtractionResult` |
 
 For example, these settings switch only fact extraction to a local endpoint:
 

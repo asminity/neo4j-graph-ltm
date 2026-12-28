@@ -53,18 +53,23 @@ class EmbeddingConfig:
 
         base_url = values.get("OPENAI_EMBEDDING_BASE_URL") or values.get("OPENAI_BASE_URL")
         api_key = values.get("OPENAI_EMBEDDING_API_KEY") or values.get("OPENAI_API_KEY")
-        if not base_url or not api_key:
-            raise ConfigurationError(
-                f"Set OPENAI_BASE_URL and OPENAI_API_KEY in {path} or the environment"
-            )
+        if not base_url:
+            raise ConfigurationError(f"Set OPENAI_EMBEDDING_BASE_URL in {path} or the environment")
+        if not api_key:
+            raise ConfigurationError(f"Set OPENAI_EMBEDDING_API_KEY in {path} or the environment")
 
-        raw_dims = values.get("EMBEDDING_DIMENSIONS")
+        dimensions_key = (
+            "OPENAI_EMBEDDING_DIMENSIONS"
+            if values.get("OPENAI_EMBEDDING_DIMENSIONS")
+            else "EMBEDDING_DIMENSIONS"
+        )
+        raw_dims = values.get(dimensions_key)
         try:
             dimensions = int(raw_dims) if raw_dims else 1536
         except ValueError as exc:
-            raise ConfigurationError("EMBEDDING_DIMENSIONS must be a positive integer") from exc
+            raise ConfigurationError(f"{dimensions_key} must be a positive integer") from exc
         if dimensions <= 0:
-            raise ConfigurationError("EMBEDDING_DIMENSIONS must be a positive integer")
+            raise ConfigurationError(f"{dimensions_key} must be a positive integer")
 
         return cls(
             base_url=base_url,
