@@ -221,20 +221,14 @@ pip install -r requirements.txt
 ```
 
 ### 2. Configure `.env`
-```env
-NEO4J_URI=bolt://127.0.0.1:7687
-NEO4J_USER=neo4j
-NEO4J_PASSWORD=your_password
-NEO4J_DATABASE=neo4j
 
-# Optional vector search
-OPENAI_EMBEDDING_BASE_URL=https://api.openai.com/v1
-OPENAI_EMBEDDING_MODEL=text-embedding-3-small
-OPENAI_EMBEDDING_API_KEY=your_embedding_api_key
-OPENAI_EMBEDDING_DIMENSIONS=1536
+If you do not have a `.env` yet, copy the [sample](.env.sample) from the repository root.
+
+```powershell
+Copy-Item .env.sample .env
 ```
 
-Set the three settings for each task in `.env`. Each task can use its own OpenAI-compatible Chat Completions endpoint with strict JSON Schema output. Existing configurations can still use a shared `OPENAI_BASE_URL`, `OPENAI_MODEL`, and `OPENAI_API_KEY` as defaults.
+Fill in your Neo4j credentials and the shared `OPENAI_BASE_URL`, `OPENAI_MODEL`, and `OPENAI_API_KEY` settings in `.env`. To use a dedicated OpenAI-compatible Chat Completions endpoint with strict JSON Schema output for a task, set all three of its overrides. To enable vector search, set `OPENAI_EMBEDDING_MODEL` and configure its endpoint and dimensions as needed.
 
 | Task | Base URL | Model name | API key | Response schema |
 | --- | --- | --- | --- | --- |
@@ -260,9 +254,12 @@ python -m ltm_schema
 ```
 
 ### 4. Add and recall a message for Asmit
+
+Run these commands from the repository root.
+
 ```powershell
-python ingest_message.py "I moved to Japan."
-python retrieve_message.py "Where do I live now?"
+python -m message_commands.ingest_message "I moved to Japan."
+python -m message_commands.retrieve_message "Where do I live now?"
 ```
 
 ### 5. Use the CLI directly
@@ -302,8 +299,8 @@ Live Neo4j integration tests automatically skip if Neo4j is unreachable.
 | [ltm_schema.py](ltm_schema.py) | Neo4j uniqueness constraints, lookup/full-text indexes, and optional vector index |
 | [ltm_extractor.py](ltm_extractor.py) | LLM extraction, quote grounding, alias confirmation, history-intent detection, and `ADD`/`NOOP`/`UPDATE`/`INVALIDATE` reconciliation |
 | [ltm_store.py](ltm_store.py) | `LTMStore` (ingest, background ingest, 4-stage retrieval, `format_context`, hygiene API, CLI) |
-| [ingest_message.py](ingest_message.py) | Add one message to Asmit's memory with a new source ID |
-| [retrieve_message.py](retrieve_message.py) | Recall facts from Asmit's memory using a question |
+| [message_commands/ingest_message.py](message_commands/ingest_message.py) | Add one message to Asmit's memory with a new source ID |
+| [message_commands/retrieve_message.py](message_commands/retrieve_message.py) | Recall facts from Asmit's memory using a question |
 | [memory_config.py](memory_config.py) | `.env` / environment loaders (`ModelConfig`, `MemoryConfig`, optional `EmbeddingConfig`) |
 | [memory_db.py](memory_db.py) | Async Neo4j driver wrapper |
 | [test_ltm.py](test_ltm.py) | Unit tests and live Neo4j integration tests |
