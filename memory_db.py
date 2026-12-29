@@ -1,6 +1,5 @@
 import asyncio
 import logging
-from uuid import uuid4
 
 from neo4j import AsyncGraphDatabase, RoutingControl
 from neo4j.exceptions import DriverError, Neo4jError
@@ -39,66 +38,22 @@ class MemoryDatabase:
     async def close(self):
         await self.driver.close()
 
-    async def _query(self, operation, query, parameters=None, *, read=False):
+    async def check(self):
         try:
             records, _, _ = await self.driver.execute_query(
-                query,
-                parameters_=parameters,
+                "RETURN 1 AS ok",
                 database_=self.database,
-                routing_=RoutingControl.READ if read else RoutingControl.WRITE,
+                routing_=RoutingControl.READ,
             )
         except (DriverError, Neo4jError) as exc:
-            logger.error("Neo4j %s failed (%s)", operation, type(exc).__name__)
+            logger.error("Neo4j connectivity check failed (%s)", type(exc).__name__)
             raise MemoryDatabaseError(
-                f"Neo4j {operation} failed ({type(exc).__name__})"
+                f"Neo4j connectivity check failed ({type(exc).__name__})"
             ) from exc
-
-        return records
-
-    async def check(self):
-        records = await self._query(
-            "connectivity check",
-            "RETURN 1 AS ok",
-            read=True,
-        )
         if not records or records[0]["ok"] != 1:
             raise MemoryDatabaseError("Unexpected response to connectivity check")
 
         logger.info("Neo4j connectivity check passed")
-
-    async def create(self, text: str) -> str:
-        memory_id = str(uuid4())
-        await self._query(
-            "create",
-            "CREATE (:ChatbotMemory {id: $id, text: $text})",
-            {"id": memory_id, "text": text},
-        )
-        return memory_id
-
-    async def read(self, memory_id: str) -> str | None:
-        rows = await self._query(
-            "read",
-            "MATCH (m:ChatbotMemory {id: $id}) RETURN m.text AS text",
-            {"id": memory_id},
-            read=True,
-        )
-        return rows[0]["text"] if rows else None
-
-    async def update(self, memory_id: str, text: str) -> bool:
-        rows = await self._query(
-            "update",
-            "MATCH (m:ChatbotMemory {id: $id}) SET m.text = $text RETURN m.id",
-            {"id": memory_id, "text": text},
-        )
-        return bool(rows)
-
-    async def delete(self, memory_id: str) -> bool:
-        rows = await self._query(
-            "delete",
-            "MATCH (m:ChatbotMemory {id: $id}) DELETE m RETURN count(*) AS deleted",
-            {"id": memory_id},
-        )
-        return rows[0]["deleted"] > 0
 
 
 async def main():
