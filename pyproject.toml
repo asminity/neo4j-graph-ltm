@@ -19,6 +19,7 @@ dependencies = [
 
 [project.urls]
 Repository = "https://github.com/asminity/neo4j-graph-ltm"
+Documentation = "https://github.com/asminity/neo4j-graph-ltm#readme"
 
 [tool.setuptools.packages.find]
 where = ["src"]

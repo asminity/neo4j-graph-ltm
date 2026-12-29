@@ -211,7 +211,7 @@ flowchart LR
 ## 7. Setup & Usage
 
 ### Requirements
-- Python 3.12+ (tested on Python 3.14)
+- Python 3.12+ (unit tests run on Python 3.12 and 3.14)
 - Neo4j `2026.11+` (uses Cypher 25 `SEARCH`)
 - OpenAI-compatible Chat Completions endpoint supporting strict JSON Schema
 
