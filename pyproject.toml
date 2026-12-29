@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neo4j-graph-ltm"
+version = "0.1.0"
+description = "Neo4j-backed long-term memory for chatbots"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "neo4j>=6,<7",
+    "python-dotenv>=1,<2",
+    "pydantic>=2.12,<3",
+    "openai>=2,<3",
+]
+
+[project.urls]
+Repository = "https://github.com/asminity/neo4j-graph-ltm"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false

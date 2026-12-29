@@ -12,9 +12,9 @@ from openai import APIError, AsyncOpenAI
 from openai.lib._pydantic import to_strict_json_schema
 
 from extractor_training.data_tools import DATA_DIR, load_split, parse_output
-from ltm_extractor import ground_facts
-from ltm_models import ExtractionResult, normalize_text
-from memory_config import ModelConfig
+from neo4j_graph_ltm.ltm_extractor import ground_facts
+from neo4j_graph_ltm.ltm_models import ExtractionResult, normalize_text
+from neo4j_graph_ltm.memory_config import ModelConfig
 
 
 def signature(fact, *, qualified=False):

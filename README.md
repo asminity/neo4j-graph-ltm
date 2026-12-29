@@ -90,11 +90,11 @@ Stores the atomic memory directly on the edge.
 ### Edge: `(:Episode)-[:MENTIONS]->(:Entity)`
 Links each ingested message to the entities mentioned in it.
 
-### Constraints & Indexes ([ltm_schema.py](ltm_schema.py))
+### Constraints & Indexes ([ltm_schema.py](src/neo4j_graph_ltm/ltm_schema.py))
 - **Uniqueness constraints (3):** `ltm_entity_id`, `ltm_episode_id`, `ltm_rel_id`
 - **Range indexes:** `ltm_entity_owner_type_name`, `ltm_entity_owner`, `ltm_episode_owner_time`, `ltm_rel_owner_active`
 - **Full-text indexes:** `ltm_entity_search` (`name`, `alias_text`) and `ltm_rel_fact_search` (`fact`)
-- **Vector index (optional):** `ltm_entity_embedding` on `:Entity.embedding` (cosine, created automatically when `OPENAI_EMBEDDING_MODEL` is configured)
+- **Vector indexes:** `ltm_entity_embedding` on entity embeddings and `ltm_rel_fact_embedding` on embeddings of saved fact text. Both use cosine similarity.
 
 All search queries use **Cypher 25 `SEARCH`** syntax (tested on Neo4j `2026.11.0`, zero deprecation warnings). Every read and write is strictly scoped by `user_id`.
 
@@ -133,7 +133,7 @@ Entities go through a **3-step resolution waterfall** (stopping at the first hit
 | Step | Mechanism | Catches |
 | --- | --- | --- |
 | **1. Exact alias lookup** | Checks normalized `name` and `aliases` array in Neo4j | Repeat mentions of already-known names/aliases |
-| **2. Candidate search** | Combines full-text (`ltm_entity_search`), acronym matching (`acronym_of()`), and vector search (`ltm_entity_embedding`, when enabled) | Full names, abbreviations, and acronyms like `IIITN` |
+| **2. Candidate search** | Combines full-text (`ltm_entity_search`), acronym matching (`acronym_of()`), and vector search (`ltm_entity_embedding`) | Full names, abbreviations, and acronyms like `IIITN` |
 | **3. LLM confirmation** | Asks `confirm_entity_match()` whether the mention matches a candidate or is new (guarded by `confidence >= 0.75` and valid candidate ID) | Safely merges true aliases while avoiding false merges (e.g. `IIIT Nagpur` vs `IIIT Hyderabad`) |
 
 When matched, the new alias is appended to `aliases` and `alias_text` so future mentions hit Step 1 immediately.
@@ -154,13 +154,13 @@ After entity resolution, `decide_memory_actions()` compares new facts against ac
 
 ## 5. Selective Memory Retrieval (Read Path)
 
-Instead of passing the entire graph to the LLM, `store.retrieve()` runs a **4-stage funnel** capped by `top_k` (default `10`) and `token_budget` (default `500`):
+Instead of passing the entire graph to the LLM, `store.retrieve()` runs a **4-stage funnel** capped by `top_k` (default `10`) and `token_budget` (default `None`):
 
 ```mermaid
 flowchart LR
     Q["User query"] --> H["History intent (explicit param or LLM)"]
     H --> P["Stage 1: Pinned core facts (LIMIT 5)"]
-    H --> S["Stage 2: Entity & REL full-text + Entity vector"]
+    H --> S["Stage 2: Lexical and vector ranks fused with RRF"]
     S --> E["Stage 3: Capped 1-2 hop expansion"]
     P --> R["Stage 4: Deduplicate, score & cap"]
     E --> R
@@ -168,12 +168,12 @@ flowchart LR
 ```
 
 1. **Pinned core profile:** always loads up to `5` active `pinned = true` facts (ordered by `importance DESC, last_seen_at DESC`), gives them a `+0.2` score boost, and sorts them first.
-2. **Parallel seeds:** full-text search on `ltm_entity_search` and `ltm_rel_fact_search`, plus vector search on `ltm_entity_embedding` (when configured).
+2. **Hybrid search:** run full-text and vector searches for both facts and entities. Fuse each pair of ranked lists with Reciprocal Rank Fusion (RRF), using `1 / (60 + rank)` per match. The theoretical two-list maximum scales to 1.0 for the final relevance term.
 3. **1–2 hop graph expansion:** walks active, non-expired `:REL` edges from seed entities (`LIMIT 20` per seed), avoiding rebounding back through the user root node.
    - Example: asking *"What database should I use for my project?"* finds `Lamit` and expands 1 hop to retrieve `Lamit is being built using PostgreSQL.`
 4. **Score & format:** deduplicates by `rel.id`, ranks by:
    ```text
-   score = 0.45 * relevance
+   score = 0.45 * relevance       // fused lexical and vector ranks
          + 0.25 * hop_proximity   // 1.0 direct, 0.7 1-hop, 0.4 2-hop
          + 0.15 * importance
          + 0.10 * recency_decay
@@ -215,20 +215,22 @@ flowchart LR
 - Neo4j `2026.11+` (uses Cypher 25 `SEARCH`)
 - OpenAI-compatible Chat Completions endpoint supporting strict JSON Schema
 
-### 1. Install dependencies
+### 1. Install the package
 ```powershell
-pip install -r requirements.txt
+python -m pip install -e .
 ```
+
+For a regular, non-editable install, run `python -m pip install .`. Import the store with `from neo4j_graph_ltm.ltm_store import LTMStore`.
 
 ### 2. Configure `.env`
 
-If you do not have a `.env` yet, copy the [sample](.env.sample) from the repository root.
+If you do not have a `.env` yet, copy the [sample](.env.sample) from the repository root. The package reads `.env` from your current working directory. Environment variables take precedence.
 
 ```powershell
 Copy-Item .env.sample .env
 ```
 
-Fill in your Neo4j credentials and the shared `OPENAI_BASE_URL`, `OPENAI_MODEL`, and `OPENAI_API_KEY` settings in `.env`. To use a dedicated OpenAI-compatible Chat Completions endpoint with strict JSON Schema output for a task, set all three of its overrides. To enable vector search, set `OPENAI_EMBEDDING_MODEL` and configure its endpoint and dimensions as needed.
+Fill in your Neo4j credentials and configure an OpenAI-compatible Chat Completions endpoint that supports strict JSON Schema output. A task uses the shared `OPENAI_BASE_URL`, `OPENAI_MODEL`, and `OPENAI_API_KEY` unless you set all three of its task-specific overrides. For hybrid search, set `OPENAI_EMBEDDING_MODEL` and match `OPENAI_EMBEDDING_DIMENSIONS` to the model's output. If the embedding service uses a separate endpoint or key, set `OPENAI_EMBEDDING_BASE_URL` and `OPENAI_EMBEDDING_API_KEY`; otherwise they fall back to the shared settings.
 
 | Task | Base URL | Model name | API key | Response schema |
 | --- | --- | --- | --- | --- |
@@ -250,17 +252,29 @@ The extraction endpoint receives `message`, `occurred_at`, and `speaker` and ret
 
 ### 3. Apply the Neo4j schema
 ```powershell
-python -m ltm_schema
+python -m neo4j_graph_ltm.ltm_schema
 ```
 
-### 4. Add and recall a message for Asmit
+For an existing database, backfill missing embeddings for each user that needs semantic recall. The command sends that user's saved fact text and entity names to the configured embedding endpoint in batches. It can be rerun after an interruption.
+
+```powershell
+python -m neo4j_graph_ltm.ltm_schema --backfill-user user_asmit
+```
+
+Use the same embedding model and dimensions for writes, queries, and backfills. Changing the model later requires re-embedding stored content and rebuilding any vector index whose dimensions change.
+
+### 4. Add and recall a message interactively
 
 Run these commands from the repository root.
 
 ```powershell
-python -m message_commands.ingest_message "I moved to Japan."
-python -m message_commands.retrieve_message "Where do I live now?"
+python -m neo4j_graph_ltm.message_commands.ingest_message
+python -m neo4j_graph_ltm.message_commands.retrieve_message
 ```
+
+Ingestion prompts for the user ID, user name, conversation ID, message ID, timestamp, and message text. Press Enter at the message ID prompt to generate an ID and at the timestamp prompt to use the current UTC time. If you supply a timestamp, include its timezone, for example `2026-12-29T14:30:00+05:30`.
+
+Recall prompts for the user ID and question. Use the same user ID you entered during ingestion. Both commands also accept the message or question as a quoted positional argument.
 
 ### 5. Use the CLI directly
 ```powershell
@@ -274,13 +288,13 @@ python -m message_commands.retrieve_message "Where do I live now?"
   "occurred_at": "2026-12-26T00:00:00+05:30",
   "content": "I study at IIITN and I am building Lamit using FastAPI and PostgreSQL."
 }
-'@ | python -m ltm_store
+'@ | python -m neo4j_graph_ltm.ltm_store
 
 # Retrieve relevant memories
-python -m ltm_store --user-id user_asmit --recall "What database should I use for my project?"
+python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --recall "What database should I use for my project?"
 
 # List active memories
-python -m ltm_store --user-id user_asmit --list
+python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --list
 ```
 
 ### 6. Run tests
@@ -295,14 +309,14 @@ Live Neo4j integration tests automatically skip if Neo4j is unreachable.
 
 | File | Responsibility |
 | --- | --- |
-| [ltm_models.py](ltm_models.py) | Pydantic models and normalization, acronym, alias, Lucene, and token helpers |
-| [ltm_schema.py](ltm_schema.py) | Neo4j uniqueness constraints, lookup/full-text indexes, and optional vector index |
-| [ltm_extractor.py](ltm_extractor.py) | LLM extraction, quote grounding, alias confirmation, history-intent detection, and `ADD`/`NOOP`/`UPDATE`/`INVALIDATE` reconciliation |
-| [ltm_store.py](ltm_store.py) | `LTMStore` (ingest, background ingest, 4-stage retrieval, `format_context`, hygiene API, CLI) |
-| [message_commands/ingest_message.py](message_commands/ingest_message.py) | Add one message to Asmit's memory with a new source ID |
-| [message_commands/retrieve_message.py](message_commands/retrieve_message.py) | Recall facts from Asmit's memory using a question |
-| [memory_config.py](memory_config.py) | `.env` / environment loaders (`ModelConfig`, `MemoryConfig`, optional `EmbeddingConfig`) |
-| [memory_db.py](memory_db.py) | Async Neo4j driver wrapper |
+| [ltm_models.py](src/neo4j_graph_ltm/ltm_models.py) | Pydantic models and normalization, acronym, alias, Lucene, and token helpers |
+| [ltm_schema.py](src/neo4j_graph_ltm/ltm_schema.py) | Neo4j uniqueness constraints, lookup, full-text, and vector indexes |
+| [ltm_extractor.py](src/neo4j_graph_ltm/ltm_extractor.py) | LLM extraction, quote grounding, alias confirmation, history-intent detection, and `ADD`/`NOOP`/`UPDATE`/`INVALIDATE` reconciliation |
+| [ltm_store.py](src/neo4j_graph_ltm/ltm_store.py) | `LTMStore` (ingest, background ingest, 4-stage retrieval, `format_context`, hygiene API, CLI) |
+| [message_commands/ingest_message.py](src/neo4j_graph_ltm/message_commands/ingest_message.py) | Prompt for user and message details, then store the message |
+| [message_commands/retrieve_message.py](src/neo4j_graph_ltm/message_commands/retrieve_message.py) | Prompt for a user ID and question, then recall relevant facts |
+| [memory_config.py](src/neo4j_graph_ltm/memory_config.py) | `.env` / environment loaders (`ModelConfig`, `MemoryConfig`, `EmbeddingConfig`) |
+| [memory_db.py](src/neo4j_graph_ltm/memory_db.py) | Async Neo4j driver wrapper |
 | [test_ltm.py](test_ltm.py) | Unit tests and live Neo4j integration tests |
 
 ---
@@ -311,3 +325,7 @@ Live Neo4j integration tests automatically skip if Neo4j is unreachable.
 - **Entity summaries:** lazily generate a 1–2 sentence `summary` on `:Entity` nodes after ~5 new facts to replace many small edges in tight prompt budgets.
 - **Tool-calling chat demo:** runnable CLI chatbot wiring `retrieve()`, `ingest_background()`, and the hygiene tools end to end.
 - **Periodic maintenance job:** scheduled duplicate-entity review and orphan cleanup across users.
+
+## License
+
+Released under the [MIT License](LICENSE).

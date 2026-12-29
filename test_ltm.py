@@ -1,19 +1,20 @@
 import json
 import unittest
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from openai.lib._pydantic import to_strict_json_schema
 
-from ltm_extractor import (
+from neo4j_graph_ltm.ltm_extractor import (
     confirm_entity_match,
     decide_memory_actions,
     detect_history_intent,
     extract,
     ground_facts,
 )
-from ltm_models import (
+from neo4j_graph_ltm.ltm_models import (
     AliasMatchDecision,
     ExtractedEntity,
     ExtractedFact,
@@ -27,10 +28,12 @@ from ltm_models import (
     escape_lucene,
     normalize_text,
 )
-from ltm_schema import apply_schema
-from ltm_store import LTMStore, format_context
-from memory_config import ConfigurationError, MemoryConfig, ModelConfig
-from memory_db import MemoryDatabase
+from neo4j_graph_ltm.ltm_schema import apply_schema
+from neo4j_graph_ltm.ltm_store import LTMStore, format_context
+from neo4j_graph_ltm.memory_config import (
+    ConfigurationError, EmbeddingConfig, MemoryConfig, ModelConfig,
+)
+from neo4j_graph_ltm.memory_db import MemoryDatabase
 
 
 def make_message(content: str, owner: str = "user_test", source: str = "msg_1") -> Message:
@@ -45,6 +48,38 @@ def make_message(content: str, owner: str = "user_test", source: str = "msg_1") 
 
 
 class UnitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hybrid_retrieval_fuses_fact_ranks(self):
+        def fact(fact_id, score):
+            return {
+                "id": fact_id,
+                "fact": fact_id,
+                "relation": "USES",
+                "subject_name": "Lamit",
+                "object_name": "PostgreSQL",
+                "score": score,
+            }
+
+        execute_query = AsyncMock(side_effect=[
+            ([], None, None),
+            ([], None, None),
+            ([fact("lexical only", 100), fact("both", 0.2)], None, None),
+            ([], None, None),
+            ([fact("vector only", 0.9), fact("both", 0.8)], None, None),
+        ])
+        db = SimpleNamespace(driver=SimpleNamespace(execute_query=execute_query), database=None)
+        embedder = AsyncMock(return_value=[[1.0, 0.0]])
+        store = LTMStore(db, embedder=embedder)
+        results = await store.retrieve("user_test", "Lamit database", include_history=False)
+
+        embedder.assert_awaited_once_with(["Lamit database"])
+        self.assertEqual(results[0].id, "both")
+        self.assertCountEqual([item.id for item in results[1:]], ["lexical only", "vector only"])
+        self.assertEqual(results[1].score, results[2].score)
+        vector_query = execute_query.await_args_list[-1]
+        self.assertIn("VECTOR INDEX ltm_rel_fact_embedding", vector_query.args[0])
+        self.assertIn("r.valid_to IS NULL", vector_query.args[0])
+        self.assertEqual(vector_query.kwargs["user_id"], "user_test")
+
     async def test_each_memory_task_selects_its_own_model(self):
         responses = [
             {"should_store": False, "entities": [], "facts": []},
@@ -60,7 +95,7 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
             "id": "rel_1", "subject_id": "user", "relation": fact.relation,
             "object_id": "college", "fact": fact.fact,
         }
-        with patch("ltm_extractor.configured_model", new_callable=AsyncMock) as caller:
+        with patch("neo4j_graph_ltm.ltm_extractor.configured_model", new_callable=AsyncMock) as caller:
             caller.side_effect = [json.dumps(response) for response in responses]
             self.assertFalse((await extract(make_message("Hello."))).should_store)
             self.assertEqual(await confirm_entity_match(
@@ -86,7 +121,7 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
             "LTM_ALIAS_API_KEY": "alias-key",
             "LTM_HISTORY_MODEL": "incomplete-history-model",
         }
-        with patch("memory_config._load_env", return_value=settings):
+        with patch("neo4j_graph_ltm.memory_config._load_env", return_value=settings):
             self.assertEqual(ModelConfig.load(prefix="LTM_ALIAS"), ModelConfig(
                 "https://alias.example/v1", "alias-model", "alias-key",
             ))
@@ -287,7 +322,14 @@ class Neo4jIntegrationTests(unittest.IsolatedAsyncioTestCase):
             owner=self.owner,
             database_=self.db.database,
         )
-        await apply_schema(self.db)
+        try:
+            self.embedding_dimensions = EmbeddingConfig.load().dimensions
+        except ConfigurationError:
+            self.embedding_dimensions = 1536
+        await apply_schema(self.db, embedding_dimensions=self.embedding_dimensions)
+
+    async def embed(self, texts):
+        return [[1.0, *([0.0] * (self.embedding_dimensions - 1))] for _ in texts]
 
     async def test_alias_resolution_and_idempotency(self):
         async def fake_model(prompt, payload, schema):
@@ -321,7 +363,7 @@ class Neo4jIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 })
             raise AssertionError(f"Unexpected schema: {schema}")
 
-        store = LTMStore(self.db, model=fake_model, use_vector_search=False)
+        store = LTMStore(self.db, model=fake_model, embedder=self.embed)
         m1 = make_message("I joined Indian Institute of Information Technology Nagpur", self.owner, "s1")
         m2 = make_message("I study at IIIT Nagpur", self.owner, "s2")
         m3 = make_message("Hackathon at IIITN", self.owner, "s3")
@@ -433,10 +475,18 @@ class Neo4jIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 })
             raise AssertionError(f"Unexpected schema: {schema}")
 
-        store = LTMStore(self.db, model=fake_model, use_vector_search=False)
+        store = LTMStore(self.db, model=fake_model, embedder=self.embed)
         await store.ingest(make_message("I live in Vadodara", self.owner, "m1"))
         await store.ingest(make_message("I moved to Pune", self.owner, "m2"))
         await store.ingest(make_message("I am building Lamit using PostgreSQL", self.owner, "m3"))
+
+        vectors, _, _ = await self.db.driver.execute_query(
+            "MATCH ()-[r:REL {user_id: $user_id}]->() "
+            "WHERE r.fact = 'Lamit uses PostgreSQL' RETURN r.embedding AS embedding",
+            user_id=self.owner,
+            database_=self.db.database,
+        )
+        self.assertEqual(len(vectors[0]["embedding"]), self.embedding_dimensions)
 
         current = await store.retrieve(self.owner, "What database is Lamit using?")
         facts = {m.fact for m in current}

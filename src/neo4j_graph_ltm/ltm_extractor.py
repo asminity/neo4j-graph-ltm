@@ -9,7 +9,7 @@ from openai import AsyncOpenAI
 from openai.lib._pydantic import to_strict_json_schema
 from pydantic import BaseModel
 
-from ltm_models import (
+from .ltm_models import (
     AliasMatchDecision,
     ExtractedEntity,
     ExtractedFact,
@@ -19,7 +19,7 @@ from ltm_models import (
     ReconcileResult,
     normalize_text,
 )
-from memory_config import EmbeddingConfig, ModelConfig
+from .memory_config import EmbeddingConfig, ModelConfig
 
 
 ModelCall = Callable[[str, str, type[BaseModel]], Awaitable[str]]
@@ -177,10 +177,10 @@ async def _call_memory_model(
     return await configured_model(prompt, payload, schema, prefix=prefix)
 
 
-async def configured_embedder(texts: list[str]) -> list[list[float]]:
-    config = EmbeddingConfig.load_optional()
-    if config is None:
-        raise RuntimeError("OPENAI_EMBEDDING_MODEL is not configured")
+async def configured_embedder(
+    texts: list[str], *, config: EmbeddingConfig | None = None,
+) -> list[list[float]]:
+    config = config or EmbeddingConfig.load()
 
     async with AsyncOpenAI(
         api_key=config.api_key,
@@ -193,7 +193,12 @@ async def configured_embedder(texts: list[str]) -> list[list[float]]:
             input=texts,
         )
 
-    return [item.embedding for item in response.data]
+    items = sorted(response.data, key=lambda item: item.index)
+    if [item.index for item in items] != list(range(len(texts))):
+        raise ValueError("Embedding endpoint returned incorrect result indices")
+    if any(len(item.embedding) != config.dimensions for item in items):
+        raise ValueError(f"Embedding endpoint must return {config.dimensions}-dimensional vectors")
+    return [item.embedding for item in items]
 
 
 def _evidence_in_message(evidence: str, message_content: str) -> bool:

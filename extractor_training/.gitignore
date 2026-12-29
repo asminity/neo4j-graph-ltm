@@ -1,4 +1,7 @@
 runs/
 /data/
-/kaggle
-/kaggle
+
+# Keep the notebooks in Git and ignore generated Kaggle files.
+/kaggle/*
+!/kaggle/memory-training-quickstart.ipynb
+!/kaggle/train-extractor-kaggle.ipynb

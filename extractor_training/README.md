@@ -18,12 +18,12 @@ The held-out file contains 300 messages, including 285 synthetic examples. Its s
 
 ## 1. Copy to the GPU laptop and validate
 
-Run commands from the project root. Copy `extractor_training/`, the root `requirements.txt`, `ltm_models.py`, `ltm_extractor.py`, and `memory_config.py`. Those files supply the real extraction prompt, schema, and evidence rules. Copy the three JSONL files and `manifest.json` into `extractor_training/data/` on the GPU laptop. The source evaluation download is only needed to audit the dataset's origin. Set any API credentials separately on the machine where scoring runs.
+Run commands from the project root. Copy the training source files from `extractor_training/`, along with `src/`, `pyproject.toml`, the root `README.md`, and `LICENSE`. These files let you install the package that provides the extraction prompt, schema, and evidence rules. Copy the three JSONL files and `manifest.json` into `extractor_training/data/` on the GPU laptop. The source evaluation download is only needed to audit the dataset's origin. Set any API credentials separately on the machine where scoring runs.
 
 Install the project dependencies in a fresh Python environment and validate the dataset. CPU is enough for this command and for scoring a remote endpoint.
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install -e .
 python -m extractor_training.data_tools
 ```
 

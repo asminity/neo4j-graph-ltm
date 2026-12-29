@@ -4,7 +4,7 @@ import logging
 from neo4j import AsyncGraphDatabase, RoutingControl
 from neo4j.exceptions import DriverError, Neo4jError
 
-from memory_config import ConfigurationError, MemoryConfig
+from .memory_config import ConfigurationError, MemoryConfig
 
 logger = logging.getLogger(__name__)
 

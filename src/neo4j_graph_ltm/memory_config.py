@@ -20,7 +20,7 @@ class ModelConfig:
     api_key: str = field(repr=False)
 
     @classmethod
-    def load(cls, path: Path = Path(__file__).with_name(".env"), *, prefix: str = "OPENAI"):
+    def load(cls, path: Path = Path(".env"), *, prefix: str = "OPENAI"):
         values = _load_env(path)
         suffixes = ("BASE_URL", "MODEL", "API_KEY")
         if not any(values.get(f"{prefix}_{suffix}") for suffix in suffixes):
@@ -45,11 +45,11 @@ class EmbeddingConfig:
     dimensions: int = 1536
 
     @classmethod
-    def load_optional(cls, path: Path = Path(__file__).with_name(".env")):
+    def load(cls, path: Path = Path(".env")):
         values = _load_env(path)
         model = values.get("OPENAI_EMBEDDING_MODEL")
         if not model:
-            return None
+            raise ConfigurationError(f"Set OPENAI_EMBEDDING_MODEL in {path} or the environment")
 
         base_url = values.get("OPENAI_EMBEDDING_BASE_URL") or values.get("OPENAI_BASE_URL")
         api_key = values.get("OPENAI_EMBEDDING_API_KEY") or values.get("OPENAI_API_KEY")
@@ -87,7 +87,7 @@ class MemoryConfig:
     database: str | None = None
 
     @classmethod
-    def load(cls, path: Path = Path(__file__).with_name(".env")):
+    def load(cls, path: Path = Path(".env")):
         values = _load_env(path)
         for key in ("NEO4J_URI", "NEO4J_USER", "NEO4J_PASSWORD"):
             if not values.get(key):

@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from ltm_extractor import EXTRACTION_PROMPT, ground_facts
-from ltm_models import ExtractionResult, Message, normalize_text
+from neo4j_graph_ltm.ltm_extractor import EXTRACTION_PROMPT, ground_facts
+from neo4j_graph_ltm.ltm_models import ExtractionResult, Message, normalize_text
 
 
 DATA_DIR = Path(__file__).with_name("data")

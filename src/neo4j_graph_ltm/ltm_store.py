@@ -7,10 +7,11 @@ import logging
 import math
 import sys
 from datetime import date, datetime, timezone
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
-from ltm_extractor import (
+from .ltm_extractor import (
     EmbedCall,
     ModelCall,
     confirm_entity_match,
@@ -20,7 +21,7 @@ from ltm_extractor import (
     extract,
     ground_facts,
 )
-from ltm_models import (
+from .ltm_models import (
     ExtractedEntity,
     ExtractedFact,
     IngestResult,
@@ -33,8 +34,8 @@ from ltm_models import (
     normalize_text,
     stable_id,
 )
-from memory_config import EmbeddingConfig, MemoryConfig
-from memory_db import MemoryDatabase
+from .memory_config import EmbeddingConfig, MemoryConfig
+from .memory_db import MemoryDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,18 @@ def format_context(memories: list[RetrievedMemory]) -> str:
     return "\n".join(lines)
 
 
+def _rrf_scores(lexical_rows, vector_rows) -> dict[str, float]:
+    """Fuse two rankings and scale the theoretical maximum to one."""
+    rank_constant = 60
+    scale = (rank_constant + 1) / 2
+    scores: dict[str, float] = {}
+    for rows in (lexical_rows, vector_rows):
+        for rank, row in enumerate(rows, start=1):
+            row_id = row["id"]
+            scores[row_id] = scores.get(row_id, 0.0) + scale / (rank_constant + rank)
+    return scores
+
+
 class LTMStore:
     def __init__(
         self,
@@ -94,7 +107,6 @@ class LTMStore:
         embedder: EmbedCall | None = None,
         min_confidence: float = 0.7,
         alias_match_confidence: float = 0.75,
-        use_vector_search: bool | None = None,
     ):
         self.db = db
         self.model = model
@@ -102,19 +114,10 @@ class LTMStore:
         self.alias_match_confidence = alias_match_confidence
         self._bg_tasks: set[asyncio.Task] = set()
 
-        if embedder is not None:
-            self.embedder: EmbedCall | None = embedder
-            self.use_vector_search = (
-                True if use_vector_search is None else use_vector_search
-            )
-        else:
-            embedding_cfg = EmbeddingConfig.load_optional()
-            self.embedder = configured_embedder if embedding_cfg else None
-            self.use_vector_search = (
-                bool(embedding_cfg)
-                if use_vector_search is None
-                else use_vector_search
-            )
+        self.embedder = (
+            embedder if embedder is not None
+            else partial(configured_embedder, config=EmbeddingConfig.load())
+        )
 
     def ingest_background(self, message: Message) -> asyncio.Task:
         """Schedule memory ingestion off the chat response path."""
@@ -131,10 +134,16 @@ class LTMStore:
         if exc is not None:
             logger.exception("Background LTM ingest failed", exc_info=exc)
 
-    async def _embed(self, texts: list[str]) -> list[list[float]] | None:
-        if not self.embedder or not texts:
-            return None
-        return await self.embedder(texts)
+    async def _embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        vectors = await self.embedder(texts)
+        if len(vectors) != len(texts) or any(
+            not vector or not all(math.isfinite(value) for value in vector) or not any(vector)
+            for vector in vectors
+        ):
+            raise ValueError("Embedder must return one finite, nonzero vector per text")
+        return vectors
 
     async def _find_exact_alias(
         self,
@@ -211,7 +220,7 @@ class LTMStore:
                 if acronym_of(row["name"]) == norm_name:
                     candidates.setdefault(row["id"], dict(row))
 
-        if self.use_vector_search and embedding is not None:
+        if embedding is not None:
             rows, _, _ = await self.db.driver.execute_query(
                 "CYPHER 25 "
                 "MATCH (node:Entity) "
@@ -288,11 +297,11 @@ class LTMStore:
                 unique_mentions.append(mention)
                 to_embed.append(f"{mention.name} ({mention.type})")
 
-        embeddings = await self._embed(to_embed) if self.use_vector_search else None
+        embeddings = await self._embed(to_embed)
         embed_map = {
-            normalize_text(mention.name): embeddings[idx]
-            for idx, mention in enumerate(unique_mentions)
-        } if embeddings else {}
+            normalize_text(mention.name): vector
+            for mention, vector in zip(unique_mentions, embeddings, strict=True)
+        }
 
         resolved_by_norm: dict[str, str] = {}
         for mention in unique_mentions:
@@ -438,6 +447,13 @@ class LTMStore:
             self.model,
         )
 
+        fact_texts = list(dict.fromkeys(
+            fact.fact
+            for (fact, _, _), (action, _) in zip(resolved_facts, actions, strict=True)
+            if action in {"ADD", "UPDATE"} and fact.polarity != "negative"
+        ))
+        fact_embeddings = dict(zip(fact_texts, await self._embed(fact_texts), strict=True))
+
         # Step 6: write everything in one transaction.
         now = datetime.now(timezone.utc)
         today = message.occurred_at.date()
@@ -558,7 +574,7 @@ class LTMStore:
                     "(o:Entity {id: $obj_id, user_id: $user_id}) "
                     "MERGE (s)-[r:REL {id: $rel_id}]->(o) "
                     "ON CREATE SET r.user_id = $user_id, "
-                    "r.relation = $relation, r.fact = $fact, "
+                    "r.relation = $relation, r.fact = $fact, r.embedding = $embedding, "
                     "r.evidence = $evidence, r.confidence = $confidence, "
                     "r.importance = $importance, r.pinned = $pinned, "
                     "r.memory_kind = $memory_kind, r.valid_from = $valid_from, "
@@ -572,6 +588,7 @@ class LTMStore:
                     rel_id=new_rel_id,
                     relation=fact.relation,
                     fact=fact.fact,
+                    embedding=fact_embeddings[fact.fact],
                     evidence=fact.evidence,
                     confidence=fact.confidence,
                     importance=fact.importance,
@@ -607,7 +624,7 @@ class LTMStore:
         query: str,
         *,
         top_k: int = 10,
-        token_budget: int = 500,
+        token_budget: int | None = None,
         include_history: bool | None = None,
         max_hops: int = 2,
     ) -> list[RetrievedMemory]:
@@ -658,74 +675,76 @@ class LTMStore:
         for row in rows:
             _record(dict(row), 1.0, 0)
 
-        # Stage 2: seed entities and direct REL hits via full-text (+ vector if enabled).
-        seed_scores: dict[str, float] = {}
+        # Stage 2: fuse independent lexical and vector ranks for facts and entities.
+        vector, = await self._embed([query])
         escaped_query = escape_lucene(query)
+        entity_lexical = []
+        fact_lexical = []
+        fact_projection = (
+            "WITH r, score, startNode(r) AS s, endNode(r) AS o "
+            "RETURN r.id AS id, r.relation AS relation, r.fact AS fact, "
+            "s.name AS subject_name, o.name AS object_name, "
+            "coalesce(r.pinned, false) AS pinned, "
+            "coalesce(r.memory_kind, 'permanent') AS memory_kind, "
+            "coalesce(r.importance, 0.7) AS importance, "
+            "coalesce(r.mention_count, 1) AS mention_count, "
+            "r.valid_from AS valid_from, r.valid_to AS valid_to, "
+            "r.expires_at AS expires_at, r.last_seen_at AS last_seen_at, "
+            "r.episode_id AS episode_id, score "
+            "ORDER BY score DESC, id LIMIT 15"
+        )
         if escaped_query:
-            ent_rows, _, _ = await self.db.driver.execute_query(
+            entity_lexical, _, _ = await self.db.driver.execute_query(
                 "CYPHER 25 "
                 "MATCH (node:Entity) "
                 "SEARCH node IN (FULLTEXT INDEX ltm_entity_search FOR $q LIMIT 25) "
                 "SCORE AS score "
                 "WHERE node.user_id = $user_id "
-                "RETURN node.id AS id, score ORDER BY score DESC LIMIT 5",
+                "RETURN node.id AS id, score ORDER BY score DESC, id LIMIT 5",
                 q=escaped_query,
                 user_id=user_id,
                 database_=self.db.database,
             )
-            max_ent = max((r["score"] for r in ent_rows), default=1.0) or 1.0
-            for row in ent_rows:
-                seed_scores[row["id"]] = max(
-                    seed_scores.get(row["id"], 0.0),
-                    row["score"] / max_ent,
-                )
-
-            rel_rows, _, _ = await self.db.driver.execute_query(
+            fact_lexical, _, _ = await self.db.driver.execute_query(
                 "CYPHER 25 "
                 "MATCH ()-[r:REL]->() "
                 "SEARCH r IN (FULLTEXT INDEX ltm_rel_fact_search FOR $q LIMIT 50) "
                 "SCORE AS score "
-                "WHERE r.user_id = $user_id "
-                f"{active_filter}"
-                "WITH r, score, startNode(r) AS s, endNode(r) AS o "
-                "RETURN r.id AS id, r.relation AS relation, r.fact AS fact, "
-                "s.name AS subject_name, o.name AS object_name, "
-                "coalesce(r.pinned, false) AS pinned, "
-                "coalesce(r.memory_kind, 'permanent') AS memory_kind, "
-                "coalesce(r.importance, 0.7) AS importance, "
-                "coalesce(r.mention_count, 1) AS mention_count, "
-                "r.valid_from AS valid_from, r.valid_to AS valid_to, "
-                "r.expires_at AS expires_at, r.last_seen_at AS last_seen_at, "
-                "r.episode_id AS episode_id, score "
-                "ORDER BY score DESC LIMIT 15",
+                f"WHERE r.user_id = $user_id {active_filter}"
+                + fact_projection,
                 q=escaped_query,
                 user_id=user_id,
                 today=today,
                 database_=self.db.database,
             )
-            max_rel = max((r["score"] for r in rel_rows), default=1.0) or 1.0
-            for row in rel_rows:
-                _record(dict(row), row["score"] / max_rel, 0)
 
-        if self.use_vector_search:
-            vectors = await self._embed([query])
-            if vectors:
-                vec_rows, _, _ = await self.db.driver.execute_query(
-                    "CYPHER 25 "
-                    "MATCH (node:Entity) "
-                    "SEARCH node IN (VECTOR INDEX ltm_entity_embedding FOR $vec LIMIT 25) "
-                    "SCORE AS score "
-                    "WHERE node.user_id = $user_id "
-                    "RETURN node.id AS id, score ORDER BY score DESC LIMIT 5",
-                    vec=vectors[0],
-                    user_id=user_id,
-                    database_=self.db.database,
-                )
-                for row in vec_rows:
-                    seed_scores[row["id"]] = max(
-                        seed_scores.get(row["id"], 0.0),
-                        float(row["score"]),
-                    )
+        entity_vector, _, _ = await self.db.driver.execute_query(
+            "CYPHER 25 "
+            "MATCH (node:Entity) "
+            "SEARCH node IN (VECTOR INDEX ltm_entity_embedding FOR $vec LIMIT 25) "
+            "SCORE AS score "
+            "WHERE node.user_id = $user_id "
+            "RETURN node.id AS id, score ORDER BY score DESC, id LIMIT 5",
+            vec=vector,
+            user_id=user_id,
+            database_=self.db.database,
+        )
+        fact_vector, _, _ = await self.db.driver.execute_query(
+            "CYPHER 25 "
+            "MATCH ()-[r:REL]->() "
+            "SEARCH r IN (VECTOR INDEX ltm_rel_fact_embedding FOR $vec "
+            "WHERE r.user_id = $user_id LIMIT 50) SCORE AS score "
+            f"WHERE r.user_id = $user_id {active_filter}"
+            + fact_projection,
+            vec=vector,
+            user_id=user_id,
+            today=today,
+            database_=self.db.database,
+        )
+        seed_scores = _rrf_scores(entity_lexical, entity_vector)
+        fact_scores = _rrf_scores(fact_lexical, fact_vector)
+        for row in (*fact_lexical, *fact_vector):
+            _record(dict(row), fact_scores[row["id"]], 0)
 
         # Stage 3: capped 1-2 hop graph expansion from seed entities.
         frontier = dict(seed_scores)
@@ -825,7 +844,7 @@ class LTMStore:
             cost = approximate_tokens(item.fact) + 6
             if len(selected) >= top_k:
                 break
-            if selected and used_tokens + cost > token_budget:
+            if token_budget is not None and selected and used_tokens + cost > token_budget:
                 break
             selected.append(item)
             used_tokens += cost
