@@ -21,6 +21,11 @@ CONSTRAINTS = (
         "FOR (ep:Episode) REQUIRE ep.id IS UNIQUE",
     ),
     (
+        "ltm_message_submission_id",
+        "CREATE CONSTRAINT ltm_message_submission_id IF NOT EXISTS "
+        "FOR (submission:MessageSubmission) REQUIRE submission.id IS UNIQUE",
+    ),
+    (
         "ltm_rel_id",
         "CREATE CONSTRAINT ltm_rel_id IF NOT EXISTS "
         "FOR ()-[r:REL]-() REQUIRE r.id IS UNIQUE",
@@ -42,6 +47,11 @@ INDEXES = (
         "ltm_episode_owner_time",
         "CREATE INDEX ltm_episode_owner_time IF NOT EXISTS "
         "FOR (ep:Episode) ON (ep.user_id, ep.occurred_at)",
+    ),
+    (
+        "ltm_message_submission_owner_reason",
+        "CREATE INDEX ltm_message_submission_owner_reason IF NOT EXISTS "
+        "FOR (submission:MessageSubmission) ON (submission.user_id, submission.skipped_reason)",
     ),
     (
         "ltm_rel_owner_active",

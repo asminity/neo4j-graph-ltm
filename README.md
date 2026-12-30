@@ -18,7 +18,7 @@ flowchart LR
     U -->|"REL: STUDIES_AT"| I
 ```
 
-- **2 Node Types:** `:Entity` and `:Episode` (the user is just an `:Entity` with `id = user_id` and `type = "user"`).
+- **Memory nodes:** `:Entity` and `:Episode` (the user is an `:Entity` with `id = user_id` and `type = "user"`). A `:MessageSubmission` node tracks an ingestion without a saved episode.
 - **2 Relationship Types:** `:REL` (the memory lives directly on the edge) and `:MENTIONS` (provenance linking raw messages to entities).
 - **3 Constraints Total:** `ltm_entity_id`, `ltm_episode_id`, `ltm_rel_id` — no per-predicate schema migrations when the LLM introduces a new relation.
 - **No Hardcoded Domain Regexes:** extraction, quote/directness understanding, alias matching, history-intent detection, and conflict reconciliation are all driven by the LLM behind minimal language-independent checks.
@@ -125,7 +125,7 @@ flowchart TD
 ## 4. Duplicate Messages, Entity Aliases & Updates
 
 ### A. Exact same message retried
-Each message gets a deterministic `episode_id = uuid5(user_id, conversation_id, source_id)`. If it already exists with matching content and timestamp, `ingest()` returns `status="replayed"` immediately — **no LLM call, no duplicate edges**. Reusing a `source_id` with different content raises a `ValueError`.
+Each message gets a deterministic episode ID derived from `user_id`, `conversation_id`, and `source_id`. If an episode with that ID already has the same content and timestamp, `ingest()` returns `status="replayed"` before calling the LLM or writing duplicate edges. Reusing the same identity with different content or a different timestamp raises a `ValueError`.
 
 ### B. Same entity under different names (`IIITN`, `IIIT Nagpur`, full name)
 Entities go through a **3-step resolution waterfall** (stopping at the first hit):
@@ -206,6 +206,35 @@ flowchart LR
 
 > Always inject `user_id` from your authenticated server session — never let the LLM choose or pass `user_id`.
 
+### Check which messages were saved
+
+```python
+for result in await store.get_message_statuses(messages):
+    print(result.message.source_id, result.status, result.skipped_reason)
+```
+
+Pass `Message` objects from your source history. The lookup preserves input order and matches on `user_id`, `conversation_id`, and `source_id`, the same identity used by `ingest()`. It checks the batch in one indexed Neo4j query without sending message content or calling an extraction or embedding model.
+
+| Status | Meaning |
+| --- | --- |
+| `saved` | An `Episode` exists, including when its facts have since become inactive. |
+| `skipped` | Ingestion recorded a skip. `skipped_reason` is `empty`, `nothing_durable`, or `ungrounded`. |
+| `submitted` | Ingestion started, but no saved episode or skip reason is recorded. Processing may still be underway or may have failed or been interrupted. |
+| `never_submitted` | The graph has no episode or submission record. Skips and failed attempts from before tracking was added also appear this way. |
+
+Use `await store.find_unsaved_messages(messages)` when you only need the original messages with no saved episode.
+
+### List skipped messages by user
+
+```python
+for skipped in await store.list_skipped_messages(user_id):
+    print(skipped.source_id or skipped.episode_id, skipped.skipped_reason)
+```
+
+This lookup only needs the user's ID. Each result includes the generated episode ID and skip reason. New records also include `source_id` and `conversation_id`. For older records created before those fields were stored, both are `None`. Once a later retry saves a message, it no longer appears in this list.
+
+For an existing database, rerun `python -m neo4j_graph_ltm.ltm_schema` to install the submission indexes before using this version.
+
 ---
 
 ## 7. Setup & Usage
@@ -248,7 +277,7 @@ LTM_EXTRACTION_MODEL=your-extraction-model
 LTM_EXTRACTION_API_KEY=your-extraction-api-key
 ```
 
-The extraction endpoint receives `message`, `occurred_at`, and `speaker` and returns the full `ExtractionResult` schema. When comparing benchmark runs, record any task-specific settings alongside the results. The bundled evaluation adapter reports the shared model in `run.json`.
+The extraction endpoint receives `message`, `occurred_at`, and `speaker` and returns the full `ExtractionResult` schema. The offline scoring command records the model it evaluated in the JSON file supplied through `--out`.
 
 ### 3. Apply the Neo4j schema
 ```powershell
@@ -263,22 +292,49 @@ python -m neo4j_graph_ltm.ltm_schema --backfill-user user_asmit
 
 Use the same embedding model and dimensions for writes, queries, and backfills. Changing the model later requires re-embedding stored content and rebuilding any vector index whose dimensions change.
 
-### 4. Add and recall a message interactively
+### 4. CLI reference
 
-Run these commands from the repository root.
+Run the commands from a directory containing your `.env`, or set the configuration in your environment. Replace `user_asmit` with your user ID.
+
+Set `LTM_USER_ID` in your shell to reuse a user ID across `ltm_store` commands. An explicit `--user-id` overrides it.
 
 ```powershell
-python -m neo4j_graph_ltm.message_commands.ingest_message
-python -m neo4j_graph_ltm.message_commands.retrieve_message
+$env:LTM_USER_ID = "user_asmit"
+python -m neo4j_graph_ltm.ltm_store --list
+python -m neo4j_graph_ltm.ltm_store --list-entities
 ```
 
-Ingestion prompts for the user ID, user name, conversation ID, message ID, timestamp, and message text. Press Enter at the message ID prompt to generate an ID and at the timestamp prompt to use the current UTC time. If you supply a timestamp, include its timezone, for example `2026-12-29T14:30:00+05:30`.
+| Action | Command |
+| --- | --- |
+| Check the Neo4j connection and credentials | `python -m neo4j_graph_ltm.memory_db` |
+| Create missing constraints and indexes | `python -m neo4j_graph_ltm.ltm_schema` |
+| Apply the schema and backfill missing embeddings for one user | `python -m neo4j_graph_ltm.ltm_schema --backfill-user user_asmit` |
+| Ingest one message interactively | `python -m neo4j_graph_ltm.message_commands.ingest_message` |
+| Ingest one `Message` JSON object from a file in PowerShell | `Get-Content -Raw .\message.json \| python -m neo4j_graph_ltm.ltm_store` |
+| Recall memories interactively | `python -m neo4j_graph_ltm.message_commands.retrieve_message` |
+| Recall memories by user ID and question | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --recall "What do you remember about me?"` |
+| List active facts as JSON | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --list` |
+| List active and historical facts as JSON | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --list --include-inactive` |
+| List skipped message IDs and reasons as JSON | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --list-skipped` |
+| List entity IDs, names, types, and aliases | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --list-entities` |
+| Rename an entity | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --update-entity ENTITY_ID --name "New name"` |
+| Merge a duplicate entity into the entity you want to keep | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --merge-entities SOURCE_ID TARGET_ID` |
+| Delete an entity and its relationships | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --delete-entity ENTITY_ID` |
+| Mark a fact inactive and retain its history | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --forget-fact FACT_ID` |
+| Permanently delete a fact relationship | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --delete-fact FACT_ID` |
+| Mark expired facts inactive | `python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --cleanup-expired` |
 
-Recall prompts for the user ID and question. Use the same user ID you entered during ingestion. Both commands also accept the message or question as a quoted positional argument.
+Interactive ingestion prompts for the user ID, user name, conversation ID, message ID, timestamp, and text. Press Enter at the conversation ID prompt to generate a new ID. The command prints that ID so you can reuse it for later messages in the same conversation. Press Enter at the message ID prompt to generate an ID and at the timestamp prompt to use the current UTC time. If you supply a timestamp, include its timezone, for example `2026-12-29T14:30:00+05:30`.
 
-### 5. Use the CLI directly
+Interactive recall prompts for the user ID and question. Both interactive commands accept their message or question as a quoted positional argument. Add `--help` to `ltm_store`, `ltm_schema`, `ingest_message`, or `retrieve_message` to see their options.
+
+The recall question is a search query for the user's graph. Both recall commands return memory context, including active pinned profile facts, even when a pinned fact does not match the search terms. Use `--list` to inspect saved facts without a question.
+
+Get entity IDs from `--list-entities` and fact IDs from `--list`. Renaming keeps the old name as a searchable alias and refreshes the entity embedding. Existing fact text and source messages retain their original wording. Deleting a fact or entity retains any original source episodes. The root user entity takes its name from ingestion and is protected from manual renaming and deletion.
+
+To ingest a single message directly from PowerShell:
+
 ```powershell
-# Ingest a single JSON message
 @'
 {
   "user_id": "user_asmit",
@@ -286,20 +342,14 @@ Recall prompts for the user ID and question. Use the same user ID you entered du
   "conversation_id": "chat_1",
   "source_id": "msg_001",
   "occurred_at": "2026-12-26T00:00:00+05:30",
-  "content": "I study at IIITN and I am building Lamit using FastAPI and PostgreSQL."
+  "content": "I am building Lammit using FastAPI and PostgreSQL."
 }
 '@ | python -m neo4j_graph_ltm.ltm_store
-
-# Retrieve relevant memories
-python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --recall "What database should I use for my project?"
-
-# List active memories
-python -m neo4j_graph_ltm.ltm_store --user-id user_asmit --list
 ```
 
-### 6. Run tests
+### 5. Run tests
 ```powershell
-python -m unittest -v
+python -m unittest -v test_ltm
 ```
 Live Neo4j integration tests automatically skip if Neo4j is unreachable.
 

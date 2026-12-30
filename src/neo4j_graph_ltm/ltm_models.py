@@ -174,3 +174,16 @@ class IngestResult(LTMModel):
     updated: int = 0
     invalidated: int = 0
     skipped_reason: str | None = None
+
+
+class MessageIngestionStatus(LTMModel):
+    message: Message
+    status: Literal["saved", "skipped", "submitted", "never_submitted"]
+    skipped_reason: str | None = None
+
+
+class SkippedMessage(LTMModel):
+    episode_id: str
+    skipped_reason: str
+    source_id: str | None = None
+    conversation_id: str | None = None

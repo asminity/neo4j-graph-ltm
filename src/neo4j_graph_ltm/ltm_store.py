@@ -5,11 +5,15 @@ import asyncio
 import json
 import logging
 import math
+import os
 import sys
+from collections.abc import Iterable
 from datetime import date, datetime, timezone
 from functools import partial
 from typing import Any
 from uuid import uuid4
+
+from neo4j import RoutingControl
 
 from .ltm_extractor import (
     EmbedCall,
@@ -26,7 +30,9 @@ from .ltm_models import (
     ExtractedFact,
     IngestResult,
     Message,
+    MessageIngestionStatus,
     RetrievedMemory,
+    SkippedMessage,
     acronym_of,
     alias_fields,
     approximate_tokens,
@@ -38,6 +44,7 @@ from .memory_config import EmbeddingConfig, MemoryConfig
 from .memory_db import MemoryDatabase
 
 logger = logging.getLogger(__name__)
+_ACTIVE_FACT = "r.valid_to IS NULL AND (r.expires_at IS NULL OR r.expires_at >= $today)"
 
 
 def _to_native_date(value: Any) -> date | None:
@@ -64,6 +71,10 @@ def _check_replay(record: Any, message: Message):
         or _to_native_datetime(record["occurred_at"]) != message.occurred_at
     ):
         raise ValueError("This source_id already identifies a different message")
+
+
+def _episode_id(message: Message) -> str:
+    return stable_id("ep", message.user_id, message.conversation_id, message.source_id)
 
 
 def format_context(memories: list[RetrievedMemory]) -> str:
@@ -266,15 +277,15 @@ class LTMStore:
                     required_names.append(raw_name)
 
         name_to_id: dict[str, str] = {}
+        user_aliases, user_alias_text = alias_fields(message.user_name, ())
         entity_records: dict[str, dict[str, Any]] = {
             user_id: {
                 "id": user_id,
                 "name": message.user_name,
                 "type": "user",
-                "aliases": alias_fields(message.user_name, ())[0],
-                "alias_text": alias_fields(message.user_name, ())[1],
+                "aliases": user_aliases,
+                "alias_text": user_alias_text,
                 "embedding": None,
-                "is_new": True,
             }
         }
 
@@ -336,7 +347,6 @@ class LTMStore:
                     "aliases": aliases,
                     "alias_text": alias_text,
                     "embedding": embed_map.get(norm),
-                    "is_new": False,
                 }
             else:
                 ent_id = stable_id("ent", user_id, mention.type.casefold(), norm)
@@ -348,7 +358,6 @@ class LTMStore:
                     "aliases": aliases,
                     "alias_text": alias_text,
                     "embedding": embed_map.get(norm),
-                    "is_new": True,
                 }
 
             resolved_by_norm[norm] = ent_id
@@ -385,34 +394,103 @@ class LTMStore:
         )
         return [dict(row) for row in rows]
 
-    async def ingest(self, message: Message) -> IngestResult:
-        episode_id = stable_id(
-            "ep",
-            message.user_id,
-            message.conversation_id,
-            message.source_id,
-        )
+    async def find_unsaved_messages(self, messages: Iterable[Message]) -> list[Message]:
+        """Return input messages without a stored episode, preserving input order."""
+        return [
+            result.message
+            for result in await self.get_message_statuses(messages)
+            if result.status != "saved"
+        ]
 
-        # Step 1: exact retry idempotency check.
+    async def get_message_statuses(
+        self, messages: Iterable[Message],
+    ) -> list[MessageIngestionStatus]:
+        """Return the recorded ingestion status of each input message in order."""
+        candidates = [(_episode_id(message), message) for message in messages]
+        if not candidates:
+            return []
+
+        owners_by_id = {episode_id: message.user_id for episode_id, message in candidates}
         rows, _, _ = await self.db.driver.execute_query(
-            "MATCH (ep:Episode {id: $id, user_id: $user_id}) "
-            "RETURN ep.content AS content, ep.occurred_at AS occurred_at",
+            "UNWIND $candidates AS candidate "
+            "OPTIONAL MATCH (ep:Episode {id: candidate.id, user_id: candidate.user_id}) "
+            "OPTIONAL MATCH (submission:MessageSubmission "
+            "{id: candidate.id, user_id: candidate.user_id}) WHERE ep IS NULL "
+            "RETURN candidate.id AS id, CASE "
+            "WHEN ep IS NOT NULL THEN 'saved' "
+            "WHEN submission.skipped_reason IS NOT NULL THEN 'skipped' "
+            "WHEN submission IS NOT NULL THEN 'submitted' ELSE 'never_submitted' END AS status, "
+            "submission.skipped_reason AS skipped_reason",
+            candidates=[
+                {"id": episode_id, "user_id": user_id}
+                for episode_id, user_id in owners_by_id.items()
+            ],
+            database_=self.db.database,
+            routing_=RoutingControl.READ,
+        )
+        outcomes = {row["id"]: row for row in rows}
+        return [
+            MessageIngestionStatus(
+                message=message,
+                status=outcomes[episode_id]["status"],
+                skipped_reason=outcomes[episode_id]["skipped_reason"],
+            )
+            for episode_id, message in candidates
+        ]
+
+    async def list_skipped_messages(self, user_id: str) -> list[SkippedMessage]:
+        """Return recorded skips for a user that still have no saved episode."""
+        rows, _, _ = await self.db.driver.execute_query(
+            "MATCH (submission:MessageSubmission {user_id: $user_id}) "
+            "WHERE submission.skipped_reason IS NOT NULL AND NOT EXISTS { "
+            "MATCH (:Episode {id: submission.id, user_id: $user_id}) } "
+            "RETURN submission.id AS episode_id, submission.skipped_reason AS skipped_reason, "
+            "submission.source_id AS source_id, submission.conversation_id AS conversation_id",
+            user_id=user_id,
+            database_=self.db.database,
+            routing_=RoutingControl.READ,
+        )
+        return [SkippedMessage(**dict(row)) for row in rows]
+
+    async def _record_skip(self, episode_id: str, message: Message, reason: str) -> IngestResult:
+        await self.db.driver.execute_query(
+            "MATCH (submission:MessageSubmission {id: $id, user_id: $user_id}) "
+            "SET submission.skipped_reason = $reason, submission.source_id = $source_id, "
+            "submission.conversation_id = $conversation_id",
+            id=episode_id,
+            user_id=message.user_id,
+            reason=reason,
+            source_id=message.source_id,
+            conversation_id=message.conversation_id,
+            database_=self.db.database,
+        )
+        return IngestResult(status="skipped", skipped_reason=reason)
+
+    async def ingest(self, message: Message) -> IngestResult:
+        episode_id = _episode_id(message)
+
+        # Step 1: check for a replay or record submission before calling the model.
+        rows, _, _ = await self.db.driver.execute_query(
+            "OPTIONAL MATCH (ep:Episode {id: $id, user_id: $user_id}) "
+            "FOREACH (_ IN CASE WHEN ep IS NULL THEN [1] ELSE [] END | "
+            "MERGE (:MessageSubmission {id: $id, user_id: $user_id})) "
+            "RETURN ep IS NOT NULL AS saved, ep.content AS content, ep.occurred_at AS occurred_at",
             id=episode_id,
             user_id=message.user_id,
             database_=self.db.database,
         )
-        if rows:
+        if rows[0]["saved"]:
             _check_replay(rows[0], message)
             return IngestResult(status="replayed", episode_id=episode_id)
 
         # Step 2: skip empty messages only; let the LLM decide what is durable.
         if not message.content.strip():
-            return IngestResult(status="skipped", skipped_reason="empty")
+            return await self._record_skip(episode_id, message, "empty")
 
         # Step 3: LLM extraction + minimal domain-free grounding.
         extraction = await extract(message, self.model)
         if not extraction.should_store:
-            return IngestResult(status="skipped", skipped_reason="nothing_durable")
+            return await self._record_skip(episode_id, message, "nothing_durable")
 
         grounded = ground_facts(
             extraction,
@@ -420,7 +498,7 @@ class LTMStore:
             min_confidence=self.min_confidence,
         )
         if not grounded:
-            return IngestResult(status="skipped", skipped_reason="ungrounded")
+            return await self._record_skip(episode_id, message, "ungrounded")
 
         # Step 4: 3-step entity resolution (exact alias -> search -> LLM confirm).
         name_to_id, entity_records = await self._resolve_entities(
@@ -602,7 +680,10 @@ class LTMStore:
 
             await tx.run(
                 "MATCH (ep:Episode {id: $id, user_id: $user_id}) "
-                "REMOVE ep.write_token",
+                "REMOVE ep.write_token "
+                "WITH ep "
+                "OPTIONAL MATCH (submission:MessageSubmission {id: $id, user_id: $user_id}) "
+                "DELETE submission",
                 id=episode_id,
                 user_id=message.user_id,
             )
@@ -647,11 +728,7 @@ class LTMStore:
             else:
                 scored[rel_id] = (prev[0], max(prev[1], relevance), min(prev[2], hop))
 
-        active_filter = (
-            ""
-            if include_history
-            else "AND r.valid_to IS NULL AND (r.expires_at IS NULL OR r.expires_at >= $today) "
-        )
+        active_filter = "" if include_history else f"AND {_ACTIVE_FACT} "
 
         # Stage 1: pinned core profile (up to 5).
         rows, _, _ = await self.db.driver.execute_query(
@@ -857,11 +934,11 @@ class LTMStore:
         *,
         include_inactive: bool = False,
     ) -> list[dict[str, Any]]:
-        status_filter = "" if include_inactive else "AND r.valid_to IS NULL "
+        status_filter = "" if include_inactive else f"WHERE {_ACTIVE_FACT} "
         rows, _, _ = await self.db.driver.execute_query(
             "MATCH (s:Entity {user_id: $user_id})-[r:REL {user_id: $user_id}]->"
             "(o:Entity {user_id: $user_id}) "
-            f"WHERE true {status_filter}"
+            f"{status_filter}"
             "RETURN r.id AS id, s.name AS subject, r.relation AS relation, "
             "o.name AS object, r.fact AS fact, r.pinned AS pinned, "
             "r.memory_kind AS memory_kind, r.valid_from AS valid_from, "
@@ -869,6 +946,7 @@ class LTMStore:
             "r.mention_count AS mention_count, r.episode_id AS episode_id "
             "ORDER BY r.last_seen_at DESC",
             user_id=user_id,
+            today=datetime.now(timezone.utc).date(),
             database_=self.db.database,
         )
         return [
@@ -886,6 +964,67 @@ class LTMStore:
             }
             for row in rows
         ]
+
+    async def list_entities(self, user_id: str) -> list[dict[str, Any]]:
+        """List entity IDs and names for one user's graph."""
+        rows, _, _ = await self.db.driver.execute_query(
+            "MATCH (e:Entity {user_id: $user_id}) "
+            "RETURN e.id AS id, e.name AS name, e.type AS type, coalesce(e.aliases, []) AS aliases "
+            "ORDER BY type, name, id",
+            user_id=user_id,
+            database_=self.db.database,
+            routing_=RoutingControl.READ,
+        )
+        return [dict(row) for row in rows]
+
+    async def rename_entity(self, user_id: str, entity_id: str, name: str) -> bool:
+        """Rename an entity while preserving its ID, relationships, and old names."""
+        name = name.strip()
+        if not name:
+            raise ValueError("The entity name must contain text")
+        if entity_id == user_id:
+            raise ValueError("The user root name comes from the message's user_name")
+
+        rows, _, _ = await self.db.driver.execute_query(
+            "MATCH (e:Entity {id: $id, user_id: $user_id}) RETURN e.type AS type",
+            id=entity_id,
+            user_id=user_id,
+            database_=self.db.database,
+        )
+        if not rows:
+            return False
+
+        entity_type = rows[0]["type"]
+        embedding, = await self._embed([f"{name} ({entity_type})"])
+
+        async def _rename(tx):
+            cursor = await tx.run(
+                "MATCH (e:Entity {id: $id, user_id: $user_id, type: $type}) "
+                "SET e.updated_at = $now RETURN e.name AS name, e.aliases AS aliases",
+                id=entity_id,
+                user_id=user_id,
+                type=entity_type,
+                now=datetime.now(timezone.utc),
+            )
+            current = await cursor.single()
+            if current is None:
+                return False
+
+            aliases, alias_text = alias_fields(name, (current["name"], *(current["aliases"] or [])))
+            await tx.run(
+                "MATCH (e:Entity {id: $id, user_id: $user_id}) "
+                "SET e.name = $name, e.aliases = $aliases, e.alias_text = $alias_text, e.embedding = $embedding",
+                id=entity_id,
+                user_id=user_id,
+                name=name,
+                aliases=aliases,
+                alias_text=alias_text,
+                embedding=embedding,
+            )
+            return True
+
+        async with self.db.driver.session(database=self.db.database) as session:
+            return await session.execute_write(_rename)
 
     async def forget_fact(
         self,
@@ -907,7 +1046,7 @@ class LTMStore:
         today = datetime.now(timezone.utc).date()
         rows, _, _ = await self.db.driver.execute_query(
             "MATCH ()-[r:REL {id: $rel_id, user_id: $user_id}]->() "
-            "SET r.valid_to = $today RETURN r.id AS id",
+            "SET r.valid_to = coalesce(r.valid_to, $today) RETURN r.id AS id",
             rel_id=rel_id,
             user_id=user_id,
             today=today,
@@ -1027,29 +1166,87 @@ class LTMStore:
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--recall", help="Retrieve relevant memories for this query")
-    parser.add_argument("--user-id", help="User ID for --recall or --list")
-    parser.add_argument("--list", action="store_true", help="List active memories")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--recall", help="Retrieve relevant memories for this query")
+    action.add_argument("--list", action="store_true", help="List active memories")
+    action.add_argument("--list-skipped", action="store_true", help="List skipped message IDs and reasons")
+    action.add_argument("--list-entities", action="store_true", help="List entity IDs, names, and aliases")
+    action.add_argument("--update-entity", metavar="ENTITY_ID", help="Rename an entity using --name")
+    action.add_argument(
+        "--merge-entities", nargs=2, metavar=("SOURCE_ID", "TARGET_ID"),
+        help="Merge the source entity into the target",
+    )
+    action.add_argument("--delete-entity", metavar="ENTITY_ID", help="Delete an entity and its relationships")
+    action.add_argument("--forget-fact", metavar="FACT_ID", help="Mark a fact inactive and keep its history")
+    action.add_argument("--delete-fact", metavar="FACT_ID", help="Permanently delete a fact relationship")
+    action.add_argument("--cleanup-expired", action="store_true", help="Mark expired facts inactive")
+    parser.add_argument(
+        "--user-id", default=os.getenv("LTM_USER_ID"),
+        help="User ID for the selected action (defaults to the LTM_USER_ID environment variable)",
+    )
+    parser.add_argument("--include-inactive", action="store_true", help="Include historical facts with --list")
+    parser.add_argument("--name", help="New name for --update-entity")
     args = parser.parse_args()
 
+    has_action = any((
+        args.recall is not None,
+        args.list,
+        args.list_skipped,
+        args.list_entities,
+        args.update_entity is not None,
+        args.merge_entities,
+        args.delete_entity is not None,
+        args.forget_fact is not None,
+        args.delete_fact is not None,
+        args.cleanup_expired,
+    ))
+    if has_action and (not args.user_id or not args.user_id.strip()):
+        parser.error("--user-id is required for the selected action unless LTM_USER_ID is set")
+    if args.include_inactive and not args.list:
+        parser.error("--include-inactive requires --list")
+    if args.update_entity is not None:
+        if not args.name or not args.name.strip():
+            parser.error("--update-entity requires --name with a nonblank value")
+    elif args.name is not None:
+        parser.error("--name requires --update-entity")
+    if args.merge_entities and args.merge_entities[0] == args.merge_entities[1]:
+        parser.error("--merge-entities requires two different entity IDs")
+
     async with MemoryDatabase(MemoryConfig.load()) as db:
-        store = LTMStore(db)
-        if args.recall:
-            if not args.user_id:
-                parser.error("--user-id is required with --recall")
+        store = LTMStore(db, embedder=configured_embedder)
+        if args.recall is not None:
             memories = await store.retrieve(args.user_id, args.recall)
             print(format_context(memories) or "(no relevant memories)")
             return
-
-        if args.list:
-            if not args.user_id:
-                parser.error("--user-id is required with --list")
-            print(json.dumps(await store.list_memories(args.user_id), indent=2))
+        if not has_action:
+            message = Message.model_validate_json(sys.stdin.read())
+            result = await store.ingest(message)
+            print(result.model_dump_json(indent=2))
             return
 
-        message = Message.model_validate_json(sys.stdin.read())
-        result = await store.ingest(message)
-        print(result.model_dump_json(indent=2))
+        user_id = args.user_id
+        try:
+            if args.list:
+                output = await store.list_memories(user_id, include_inactive=args.include_inactive)
+            elif args.list_skipped:
+                output = [item.model_dump() for item in await store.list_skipped_messages(user_id)]
+            elif args.list_entities:
+                output = await store.list_entities(user_id)
+            elif args.update_entity is not None:
+                output = {"updated": await store.rename_entity(user_id, args.update_entity, args.name)}
+            elif args.merge_entities:
+                output = {"merged": await store.merge_entities(user_id, *args.merge_entities)}
+            elif args.delete_entity is not None:
+                output = {"deleted": await store.forget_entity(user_id, args.delete_entity)}
+            elif args.forget_fact is not None:
+                output = {"forgotten": await store.forget_fact(user_id, args.forget_fact)}
+            elif args.delete_fact is not None:
+                output = {"deleted": await store.forget_fact(user_id, args.delete_fact, hard_delete=True)}
+            else:
+                output = {"expired": await store.cleanup_expired(user_id)}
+        except ValueError as error:
+            parser.exit(1, f"{error}\n")
+        print(json.dumps(output, indent=2))
 
 
 if __name__ == "__main__":

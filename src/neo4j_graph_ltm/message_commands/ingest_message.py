@@ -17,6 +17,7 @@ async def ingest(message: Message):
         result = await LTMStore(db).ingest(message)
 
     print(f"User ID: {message.user_id}")
+    print(f"Conversation ID: {message.conversation_id}")
     print(f"Message ID: {message.source_id}")
     print(result.model_dump_json(indent=2))
 
@@ -32,7 +33,10 @@ def main():
     try:
         user_id = _prompt_required("User ID")
         user_name = _prompt_required("User name")
-        conversation_id = _prompt_required("Conversation ID")
+        conversation_id = (
+            input("Conversation ID [Enter for a new conversation]: ").strip()
+            or f"conv_{uuid4().hex}"
+        )
         source_id = input("Message ID [Enter to generate]: ").strip() or f"msg_{uuid4().hex}"
         timestamp = input("Message time [ISO 8601 with timezone, Enter for current UTC]: ").strip()
         if timestamp:
